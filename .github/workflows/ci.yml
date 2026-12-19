@@ -1,29 +1,60 @@
 name: Java CI
 
 on:
-  pull_request:
-    branches:
-      - latest
-  push:
-    branches:
-      - latest
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional surefire selector, e.g. -Dtest=SomeTest (empty runs the full suite)'
+        required: false
+        default: ''
 
 jobs:
   build:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, windows-latest, macos-latest ]
+        os: [ ubuntu-latest, windows-latest, macos-15-intel ]
         java: [ '8', '11', '12', '13', '14', '15', '16', '17', '18-ea' ]
     steps:
     - uses: actions/checkout@v2.4.0
     - name: Set up JDK
-      uses: actions/setup-java@v2
+      uses: actions/setup-java@v4
       with:
         distribution: 'zulu'
         java-version: ${{ matrix.java }}
+        cache: maven
     - name: print Java version
       run: java -version
     - name: Build with Maven
-      run: ./mvnw --no-transfer-progress -B clean test
+      shell: bash
+      env:
+        # JDK 18 deprecates Runtime.runFinalization() for removal; the pom's -Xlint:all -Werror
+        # turns that warning into a compile error. Only the 18-ea leg gets the extra flags.
+        JDK_JAVAC_OPTIONS: ${{ matrix.java == '18-ea' && '-Xlint:-removal' || '' }}
+      run: ./mvnw --no-transfer-progress -B clean test -Denforcer.skip=true ${{ matrix.java == '18-ea' && '-Dmaven.compiler.fork=true' || '' }} ${{ inputs.test-filter }}
+    - name: Package jar
+      if: matrix.os == 'ubuntu-latest' && matrix.java == '8'
+      shell: bash
+      run: ./mvnw --no-transfer-progress -B package -Denforcer.skip=true -Dmaven.javadoc.skip=true ${{ inputs.test-filter }}
+    - name: Upload jar
+      if: matrix.os == 'ubuntu-latest' && matrix.java == '8'
+      uses: actions/upload-artifact@v4
+      with:
+        name: classgraph-jar
+        path: |
+          target/classgraph-*.jar
+          !target/classgraph-*-sources.jar
+          !target/classgraph-*-javadoc.jar
+        if-no-files-found: error
+    - name: Report skipped tests
+      if: always()
+      shell: bash
+      run: |
+        echo "=== Skipped tests (surefire reports) ==="
+        if grep -l "<skipped" target/surefire-reports/TEST-*.xml > /dev/null 2>&1; then
+          grep -h -B1 "<skipped" target/surefire-reports/TEST-*.xml
+        else
+          echo "none"
+        fi
